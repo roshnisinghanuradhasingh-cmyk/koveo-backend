@@ -1253,8 +1253,23 @@ io.on('connection', (socket) => {
         existingList.push(cleanStatus);
         global.koveoStatusesMap.set(ownerPhone, existingList.slice(-30)); // Max 30 active segments per user
 
-        // Broadcast lightweight status metadata to all connected users
-        socket.broadcast.emit('receive_status_update', cleanStatus);
+        // Respect Status Privacy (all / except / only) when broadcasting
+        cleanStatus.privacy = statusData.privacy || { mode: 'all', phones: [] };
+        const canViewerSee = (viewerPhone) => {
+            const v = normalizeServerPhone(viewerPhone);
+            if (!v || v === ownerPhone) return true;
+            const p = cleanStatus.privacy;
+            if (!p || p.mode === 'all') return true;
+            const list = Array.isArray(p.phones) ? p.phones.map(normalizeServerPhone) : [];
+            if (p.mode === 'except') return !list.includes(v);
+            if (p.mode === 'only') return list.includes(v);
+            return true;
+        };
+        io.sockets.sockets.forEach((peerSock) => {
+            if (peerSock.id !== socket.id && peerSock.connected && canViewerSee(peerSock.userPhone)) {
+                peerSock.emit('receive_status_update', cleanStatus);
+            }
+        });
 
         // Mirror to owner's companion devices
         const { sockIds: mySocks } = getAllSocketsForPhone(ownerPhone);
@@ -1272,14 +1287,24 @@ io.on('connection', (socket) => {
         callback({ success: !!data, mediaId, data: data || null });
     });
 
-    // 3. Sync All Active (<24h) Statuses on Login / Refresh
+    // 3. Sync All Active (<24h) Statuses on Login / Refresh (Respects Privacy!)
     socket.on('request_active_statuses', (callback) => {
         pruneExpiredServerStatuses();
+        const viewerPhone = normalizeServerPhone(socket.userPhone || '');
         const allActive = {};
         global.koveoStatusesMap.forEach((list, phoneKey) => {
-            if (list && list.length > 0) {
-                allActive[phoneKey] = list;
-            }
+            if (!Array.isArray(list) || list.length === 0) return;
+            const visibleList = list.filter(st => {
+                const owner = normalizeServerPhone(st.ownerPhone || phoneKey);
+                if (!viewerPhone || viewerPhone === owner) return true;
+                const p = st.privacy;
+                if (!p || p.mode === 'all') return true;
+                const pList = Array.isArray(p.phones) ? p.phones.map(normalizeServerPhone) : [];
+                if (p.mode === 'except') return !pList.includes(viewerPhone);
+                if (p.mode === 'only') return pList.includes(viewerPhone);
+                return true;
+            });
+            if (visibleList.length > 0) allActive[phoneKey] = visibleList;
         });
         socket.emit('active_statuses_bundle', allActive);
         if (typeof callback === 'function') callback(allActive);
@@ -1373,6 +1398,47 @@ io.on('connection', (socket) => {
 
         io.emit('status_deleted', { ownerPhone, statusId: data.statusId });
         if (typeof callback === 'function') callback({ success: true });
+    });
+
+    // ==========================================
+    // 💬 24-HOUR INSTAGRAM-STYLE FLOATING NOTES RELAY
+    // ==========================================
+    if (!global.koveoNotesMap) global.koveoNotesMap = new Map();
+
+    socket.on('publish_note', (noteData) => {
+        if (!socket.isAuthenticated || !socket.userPhone || !noteData) return;
+        const ownerPhone = normalizeServerPhone(socket.userPhone);
+        const ownerProfile = registeredUsers.get(ownerPhone) || {};
+        const now = Date.now();
+        const cleanNote = {
+            ownerPhone,
+            name: noteData.name || ownerProfile.name || ownerPhone,
+            dpUrl: noteData.dpUrl || ownerProfile.dpUrl || '',
+            text: String(noteData.text || '').slice(0, 60),
+            themeId: noteData.themeId || 'glass',
+            music: noteData.music || null,
+            createdAt: now,
+            expiresAt: now + STATUS_TTL_MS
+        };
+        global.koveoNotesMap.set(ownerPhone, cleanNote);
+        socket.broadcast.emit('receive_note_update', cleanNote);
+    });
+
+    socket.on('request_active_notes', () => {
+        const now = Date.now();
+        const bundle = {};
+        global.koveoNotesMap.forEach((n, pKey) => {
+            if ((now - (n.createdAt || now)) < STATUS_TTL_MS) bundle[pKey] = n;
+            else global.koveoNotesMap.delete(pKey);
+        });
+        socket.emit('active_notes_bundle', bundle);
+    });
+
+    socket.on('delete_note', () => {
+        if (!socket.isAuthenticated || !socket.userPhone) return;
+        const ownerPhone = normalizeServerPhone(socket.userPhone);
+        global.koveoNotesMap.delete(ownerPhone);
+        io.emit('note_deleted', { ownerPhone });
     });
 
     // 🔴 MULTI-DEVICE DISCONNECT LOGIC & GHOST CALL CANCELLATION
