@@ -1237,6 +1237,11 @@ io.on('connection', (socket) => {
             dpUrl: statusData.dpUrl || ownerProfile.dpUrl || '',
             bg: statusData.bg || '#00d4ff',
             fontFamily: statusData.fontFamily || 'Inter, sans-serif',
+            textColor: statusData.textColor || '#ffffff',
+            textAlign: statusData.textAlign || 'center',
+            fontSize: statusData.fontSize || '28px',
+            textBgStyle: statusData.textBgStyle || 'none',
+            storyOverlays: Array.isArray(statusData.storyOverlays) ? statusData.storyOverlays.slice(0, 20) : [],
             content: statusData.mediaType === 'text' ? String(statusData.content || '') : '',
             caption: String(statusData.caption || ''),
             mediaType: statusData.mediaType || 'text',
@@ -1439,6 +1444,238 @@ io.on('connection', (socket) => {
         const ownerPhone = normalizeServerPhone(socket.userPhone);
         global.koveoNotesMap.delete(ownerPhone);
         io.emit('note_deleted', { ownerPhone });
+    });
+
+    // ==========================================
+    // 🌐 REAL-TIME COMMUNITIES (HUBS) ENGINE + DISK PERSISTENCE
+    // ==========================================
+    if (!global.koveoCommunitiesMap) {
+        global.koveoCommunitiesMap = new Map();
+        global.COMMUNITIES_DB_FILE = path.join(__dirname, 'koveo_communities_db.json');
+        try {
+            if (fs.existsSync(global.COMMUNITIES_DB_FILE)) {
+                const raw = JSON.parse(fs.readFileSync(global.COMMUNITIES_DB_FILE, 'utf8') || '{}');
+                Object.entries(raw).forEach(([id, h]) => global.koveoCommunitiesMap.set(id, h));
+            }
+        } catch (e) {}
+    }
+
+    const saveCommunitiesToDisk = () => {
+        try {
+            const obj = {};
+            global.koveoCommunitiesMap.forEach((v, k) => { obj[k] = v; });
+            fs.writeFileSync(global.COMMUNITIES_DB_FILE, JSON.stringify(obj, null, 2), 'utf8');
+        } catch (e) {}
+    };
+
+    const notifyHubMembers = (hub, eventName, payload) => {
+        (hub.members || []).forEach(mPhone => {
+            const { sockIds } = getAllSocketsForPhone(mPhone);
+            sockIds.forEach(sId => io.to(sId).emit(eventName, payload));
+        });
+    };
+
+    // 1. Create New Community (Hub)
+    socket.on('create_community', (data, callback) => {
+        if (!socket.isAuthenticated || !socket.userPhone || !data?.name) {
+            if (typeof callback === 'function') callback({ success: false });
+            return;
+        }
+        const adminPhone = normalizeServerPhone(socket.userPhone);
+        const hubId = data.id || ('hub_' + Date.now() + '_' + crypto.randomBytes(2).toString('hex'));
+        const inviteToken = crypto.randomBytes(6).toString('hex');
+        const cleanHandle = String(data.handle || data.name || '')
+            .toLowerCase()
+            .replace(/[^a-z0-9_]/g, '')
+            .slice(0, 24) || ('hub_' + inviteToken.slice(0, 6));
+        const memberSet = new Set([adminPhone, ...(Array.isArray(data.members) ? data.members.map(normalizeServerPhone) : [])].filter(Boolean));
+
+        const hub = {
+            id: hubId,
+            name: String(data.name).trim().slice(0, 60),
+            handle: cleanHandle,
+            isPublic: data.isPublic !== false,
+            desc: String(data.desc || 'Encrypted Koveo Community').trim().slice(0, 200),
+            dpUrl: data.dpUrl || '',
+            inviteToken,
+            inviteLink: `https://koveo.network/hub/${inviteToken}`,
+            admins: [adminPhone],
+            members: Array.from(memberSet),
+            subGroups: Array.isArray(data.subGroups) ? data.subGroups : [],
+            lastAnnouncement: 'Community created',
+            lastTime: data.lastTime || 'Just now',
+            createdAt: Date.now()
+        };
+
+        global.koveoCommunitiesMap.set(hubId, hub);
+        saveCommunitiesToDisk();
+        notifyHubMembers(hub, 'community_updated', hub);
+        if (typeof callback === 'function') callback({ success: true, hub });
+    });
+
+    // 2. Sync All Communities for Current User
+    socket.on('request_my_communities', (callback) => {
+        if (!socket.isAuthenticated || !socket.userPhone) return;
+        const myPhone = normalizeServerPhone(socket.userPhone);
+        const mine = [];
+        global.koveoCommunitiesMap.forEach(hub => {
+            if ((hub.members || []).includes(myPhone)) mine.push(hub);
+        });
+        socket.emit('my_communities_bundle', mine);
+        if (typeof callback === 'function') callback(mine);
+    });
+
+    // 3A. Explore / Search Public Communities (Telegram & WhatsApp Channels Style)
+    socket.on('discover_communities', (query, callback) => {
+        if (typeof callback !== 'function') return;
+        const q = String(query || '').toLowerCase().replace(/^@/, '').trim();
+        const myPhone = normalizeServerPhone(socket.userPhone || '');
+        const results = [];
+
+        global.koveoCommunitiesMap.forEach(hub => {
+            if (hub.isPublic === false) return;
+            const match = !q
+                || (hub.name || '').toLowerCase().includes(q)
+                || (hub.handle || '').toLowerCase().includes(q)
+                || (hub.desc || '').toLowerCase().includes(q);
+            if (match) {
+                results.push({
+                    id: hub.id,
+                    name: hub.name,
+                    handle: hub.handle || '',
+                    desc: hub.desc || '',
+                    dpUrl: hub.dpUrl || '',
+                    memberCount: (hub.members || []).length,
+                    groupCount: (hub.subGroups || []).length,
+                    joined: (hub.members || []).includes(myPhone)
+                });
+            }
+        });
+        results.sort((a, b) => b.memberCount - a.memberCount);
+        callback(results.slice(0, 40));
+    });
+
+    // 3B. 1-Tap Join Community (By Hub ID, @handle, or Invite Link URL)
+    socket.on('join_community_direct', (payload, callback) => {
+        if (!socket.isAuthenticated || !socket.userPhone) {
+            if (typeof callback === 'function') callback({ success: false, message: 'Login required' });
+            return;
+        }
+        const myPhone = normalizeServerPhone(socket.userPhone);
+        const hubId = payload?.hubId || '';
+        const rawLink = String(payload?.inviteLink || '').trim();
+        const tokenMatch = rawLink.match(/\/hub\/([a-zA-Z0-9_-]+)/);
+        const token = payload?.inviteToken || (tokenMatch ? tokenMatch[1] : '');
+        const handleQ = String(payload?.handle || '').toLowerCase().replace(/^@/, '').trim();
+
+        let matchedHub = hubId ? global.koveoCommunitiesMap.get(hubId) : null;
+        if (!matchedHub) {
+            global.koveoCommunitiesMap.forEach(hub => {
+                if ((token && (hub.inviteToken === token || hub.id === token)) || (handleQ && hub.isPublic !== false && hub.handle === handleQ)) {
+                    matchedHub = hub;
+                }
+            });
+        }
+
+        if (!matchedHub) {
+            if (typeof callback === 'function') callback({ success: false, message: 'Community not found or link expired' });
+            return;
+        }
+        if (!matchedHub.members.includes(myPhone)) {
+            matchedHub.members.push(myPhone);
+            saveCommunitiesToDisk();
+        }
+        notifyHubMembers(matchedHub, 'community_updated', matchedHub);
+        if (typeof callback === 'function') callback({ success: true, hub: matchedHub });
+    });
+
+    // 3C. Admin Direct Add Members to Community
+    socket.on('add_members_to_community', (data, callback) => {
+        if (!socket.isAuthenticated || !socket.userPhone || !data?.hubId || !Array.isArray(data?.phones)) return;
+        const hub = global.koveoCommunitiesMap.get(data.hubId);
+        if (!hub) return;
+        const myPhone = normalizeServerPhone(socket.userPhone);
+        if (!hub.admins.includes(myPhone)) {
+            if (typeof callback === 'function') callback({ success: false, message: 'Only admins can add members' });
+            return;
+        }
+        data.phones.forEach(p => {
+            const norm = normalizeServerPhone(p);
+            if (norm && !hub.members.includes(norm)) hub.members.push(norm);
+        });
+        saveCommunitiesToDisk();
+        notifyHubMembers(hub, 'community_updated', hub);
+        if (typeof callback === 'function') callback({ success: true, hub });
+    });
+
+    // 4. Add Sub-Group inside Community
+    socket.on('add_group_to_community', (data, callback) => {
+        if (!socket.isAuthenticated || !socket.userPhone || !data?.hubId || !data?.group) return;
+        const hub = global.koveoCommunitiesMap.get(data.hubId);
+        if (!hub) return;
+        const myPhone = normalizeServerPhone(socket.userPhone);
+        if (!hub.admins.includes(myPhone)) {
+            if (typeof callback === 'function') callback({ success: false, message: 'Only admins can add sub-groups' });
+            return;
+        }
+        if (!Array.isArray(hub.subGroups)) hub.subGroups = [];
+        if (!hub.subGroups.some(g => g.id === data.group.id)) {
+            hub.subGroups.push(data.group);
+            saveCommunitiesToDisk();
+        }
+        notifyHubMembers(hub, 'community_updated', hub);
+        if (typeof callback === 'function') callback({ success: true, hub });
+    });
+
+    // 5. Broadcast Community Announcement (Admin Only)
+    socket.on('send_community_announcement', (data, callback) => {
+        if (!socket.isAuthenticated || !socket.userPhone || !data?.hubId || !data?.text) return;
+        const hub = global.koveoCommunitiesMap.get(data.hubId);
+        if (!hub) return;
+        const myPhone = normalizeServerPhone(socket.userPhone);
+        if (!hub.admins.includes(myPhone)) {
+            if (typeof callback === 'function') callback({ success: false, message: 'Only admins can post announcements' });
+            return;
+        }
+        const senderProfile = registeredUsers.get(myPhone) || {};
+        const annPacket = {
+            id: data.id || ('ann_' + Date.now()),
+            hubId: hub.id,
+            hubName: hub.name,
+            senderId: myPhone,
+            senderName: data.senderName || senderProfile.name || myPhone,
+            text: data.text,
+            timestamp: data.timestamp || 'Just now',
+            createdAt: Date.now()
+        };
+        hub.lastAnnouncement = data.text;
+        hub.lastTime = annPacket.timestamp;
+        saveCommunitiesToDisk();
+
+        notifyHubMembers(hub, 'receive_community_announcement', annPacket);
+        notifyHubMembers(hub, 'community_updated', hub);
+        if (typeof callback === 'function') callback({ success: true });
+    });
+
+    // 6. Leave or Delete Community
+    socket.on('leave_community', (data, callback) => {
+        if (!socket.isAuthenticated || !socket.userPhone || !data?.hubId) return;
+        const hub = global.koveoCommunitiesMap.get(data.hubId);
+        if (!hub) return;
+        const myPhone = normalizeServerPhone(socket.userPhone);
+
+        if (data.deleteAll && hub.admins.includes(myPhone)) {
+            notifyHubMembers(hub, 'community_removed', { hubId: hub.id });
+            global.koveoCommunitiesMap.delete(hub.id);
+        } else {
+            hub.members = (hub.members || []).filter(p => p !== myPhone);
+            hub.admins = (hub.admins || []).filter(p => p !== myPhone);
+            if (hub.members.length === 0) global.koveoCommunitiesMap.delete(hub.id);
+            else notifyHubMembers(hub, 'community_updated', hub);
+            socket.emit('community_removed', { hubId: hub.id });
+        }
+        saveCommunitiesToDisk();
+        if (typeof callback === 'function') callback({ success: true });
     });
 
     // 🔴 MULTI-DEVICE DISCONNECT LOGIC & GHOST CALL CANCELLATION
