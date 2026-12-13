@@ -1406,15 +1406,52 @@ io.on('connection', (socket) => {
     });
 
     // ==========================================
-    // 💬 24-HOUR INSTAGRAM-STYLE FLOATING NOTES RELAY
+    // 💬 24-HOUR INSTAGRAM-STYLE FLOATING NOTES RELAY (LIVE PRIVACY + LIKES)
     // ==========================================
     if (!global.koveoNotesMap) global.koveoNotesMap = new Map();
+
+    const canViewerSeeNote = (viewerPhone, note) => {
+        if (!note) return false;
+        const v = normalizeServerPhone(viewerPhone || '');
+        const owner = normalizeServerPhone(note.ownerPhone || '');
+        if (!v) return false;
+        if (v === owner) return true;
+        const priv = note.privacy || { mode: 'all', phones: [] };
+        if (priv.mode === 'selected') {
+            const allowed = Array.isArray(priv.phones) ? priv.phones.map(normalizeServerPhone) : [];
+            return allowed.includes(v);
+        }
+        return true;
+    };
+
+    const syncNoteVisibilityAcrossSockets = (note, ownerSocketId = null) => {
+        const ownerPhone = normalizeServerPhone(note.ownerPhone);
+        io.sockets.sockets.forEach((peerSock) => {
+            if (!peerSock.connected || !peerSock.userPhone) return;
+            const peerNorm = normalizeServerPhone(peerSock.userPhone);
+            if (peerNorm === ownerPhone) {
+                if (peerSock.id !== ownerSocketId) peerSock.emit('receive_note_update', note);
+                return;
+            }
+            if (canViewerSeeNote(peerNorm, note)) {
+                peerSock.emit('receive_note_update', note);
+            } else {
+                // Instantly remove note from anyone who was unselected!
+                peerSock.emit('note_deleted', { ownerPhone });
+            }
+        });
+    };
 
     socket.on('publish_note', (noteData) => {
         if (!socket.isAuthenticated || !socket.userPhone || !noteData) return;
         const ownerPhone = normalizeServerPhone(socket.userPhone);
         const ownerProfile = registeredUsers.get(ownerPhone) || {};
+        const prev = global.koveoNotesMap.get(ownerPhone);
         const now = Date.now();
+        const priv = noteData.privacy && noteData.privacy.mode === 'selected'
+            ? { mode: 'selected', phones: (noteData.privacy.phones || []).map(normalizeServerPhone).filter(Boolean) }
+            : { mode: 'all', phones: [] };
+
         const cleanNote = {
             ownerPhone,
             name: noteData.name || ownerProfile.name || ownerPhone,
@@ -1422,19 +1459,86 @@ io.on('connection', (socket) => {
             text: String(noteData.text || '').slice(0, 60),
             themeId: noteData.themeId || 'glass',
             music: noteData.music || null,
+            privacy: priv,
+            likes: Array.isArray(noteData.likes) ? noteData.likes : (prev?.likes || []),
             createdAt: now,
             expiresAt: now + STATUS_TTL_MS
         };
         global.koveoNotesMap.set(ownerPhone, cleanNote);
-        socket.broadcast.emit('receive_note_update', cleanNote);
+        syncNoteVisibilityAcrossSockets(cleanNote, socket.id);
+    });
+
+    // Live Audience Update on an Already-Posted Note (Instantly hides from removed users!)
+    socket.on('update_note_privacy', (privData, callback) => {
+        if (!socket.isAuthenticated || !socket.userPhone) return;
+        const ownerPhone = normalizeServerPhone(socket.userPhone);
+        const activeNote = global.koveoNotesMap.get(ownerPhone);
+        if (!activeNote) {
+            if (typeof callback === 'function') callback({ success: false });
+            return;
+        }
+        activeNote.privacy = (privData && privData.mode === 'selected')
+            ? { mode: 'selected', phones: (privData.phones || []).map(normalizeServerPhone).filter(Boolean) }
+            : { mode: 'all', phones: [] };
+        global.koveoNotesMap.set(ownerPhone, activeNote);
+        syncNoteVisibilityAcrossSockets(activeNote, socket.id);
+        if (typeof callback === 'function') callback({ success: true, note: activeNote });
+    });
+
+    // Real-Time Note Like / Unlike with Lively Notification to Owner
+    socket.on('like_note', (data, callback) => {
+        if (!socket.isAuthenticated || !socket.userPhone || !data?.ownerPhone) return;
+        const likerPhone = normalizeServerPhone(socket.userPhone);
+        const ownerPhone = normalizeServerPhone(data.ownerPhone);
+        if (!likerPhone || likerPhone === ownerPhone) return;
+
+        const targetNote = global.koveoNotesMap.get(ownerPhone);
+        if (!targetNote || !canViewerSeeNote(likerPhone, targetNote)) return;
+
+        if (!Array.isArray(targetNote.likes)) targetNote.likes = [];
+        const existingIdx = targetNote.likes.findIndex(l => normalizeServerPhone(l.phone) === likerPhone);
+        let isNowLiked = false;
+
+        if (existingIdx > -1) {
+            targetNote.likes.splice(existingIdx, 1);
+            isNowLiked = false;
+        } else {
+            const likerProfile = registeredUsers.get(likerPhone) || {};
+            targetNote.likes.unshift({
+                phone: likerPhone,
+                name: data.likerName || likerProfile.name || likerPhone,
+                dpUrl: data.likerDp || likerProfile.dpUrl || '',
+                likedAt: Date.now()
+            });
+            isNowLiked = true;
+        }
+
+        const updatePayload = {
+            ownerPhone,
+            likerPhone,
+            likerName: data.likerName || (registeredUsers.get(likerPhone)?.name) || likerPhone,
+            liked: isNowLiked,
+            likes: targetNote.likes
+        };
+
+        const { sockIds: ownerSocks } = getAllSocketsForPhone(ownerPhone);
+        ownerSocks.forEach(sId => io.to(sId).emit('note_like_update', updatePayload));
+        const { sockIds: likerSocks } = getAllSocketsForPhone(likerPhone);
+        likerSocks.forEach(sId => io.to(sId).emit('note_like_update', updatePayload));
+
+        if (typeof callback === 'function') callback({ success: true, liked: isNowLiked, likes: targetNote.likes });
     });
 
     socket.on('request_active_notes', () => {
         const now = Date.now();
+        const viewerPhone = normalizeServerPhone(socket.userPhone || '');
         const bundle = {};
         global.koveoNotesMap.forEach((n, pKey) => {
-            if ((now - (n.createdAt || now)) < STATUS_TTL_MS) bundle[pKey] = n;
-            else global.koveoNotesMap.delete(pKey);
+            if ((now - (n.createdAt || now)) < STATUS_TTL_MS) {
+                if (canViewerSeeNote(viewerPhone, n)) bundle[pKey] = n;
+            } else {
+                global.koveoNotesMap.delete(pKey);
+            }
         });
         socket.emit('active_notes_bundle', bundle);
     });
