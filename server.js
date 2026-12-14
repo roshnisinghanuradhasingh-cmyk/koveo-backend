@@ -1188,12 +1188,63 @@ io.on('connection', (socket) => {
     });
 
     // ==========================================
-    // 🟢 24-HOUR STATUS (SIGNALS) ENGINE & MEDIA RELAY
+    // 🟢 24-HOUR STATUS (SIGNALS) ENGINE, DISK CACHE & P2P MEDIA RELAY
     // ==========================================
-    if (!global.koveoStatusesMap) global.koveoStatusesMap = new Map(); // phone -> Array of status metadata
-    if (!global.koveoStatusMediaMap) global.koveoStatusMediaMap = new Map(); // mediaId -> Base64 string
-
     const STATUS_TTL_MS = 24 * 60 * 60 * 1000; // Strict 24 Hours
+    const SIGNALS_DB_FILE = path.join(__dirname, 'koveo_signals_cache.json');
+    const MAX_SERVER_MEDIA_BLOBS = 40; // Caps Render RAM usage so server never OOM-crashes
+
+    if (!global.koveoStatusesMap) global.koveoStatusesMap = new Map();
+    if (!global.koveoNotesMap) global.koveoNotesMap = new Map();
+    if (!global.koveoStatusMediaMap) global.koveoStatusMediaMap = new Map();
+    if (!global.pendingMediaRelays) global.pendingMediaRelays = new Map();
+
+    // Load cached <24h statuses & notes once on server boot
+    if (!global._signalsDiskLoaded) {
+        global._signalsDiskLoaded = true;
+        try {
+            if (fs.existsSync(SIGNALS_DB_FILE)) {
+                const raw = JSON.parse(fs.readFileSync(SIGNALS_DB_FILE, 'utf8') || '{}');
+                const nowBoot = Date.now();
+                if (raw.statuses && typeof raw.statuses === 'object') {
+                    Object.entries(raw.statuses).forEach(([phone, list]) => {
+                        const fresh = (Array.isArray(list) ? list : []).filter(s => (nowBoot - Number(s.createdAt || nowBoot)) < STATUS_TTL_MS);
+                        if (fresh.length > 0) global.koveoStatusesMap.set(phone, fresh);
+                    });
+                }
+                if (raw.notes && typeof raw.notes === 'object') {
+                    Object.entries(raw.notes).forEach(([phone, note]) => {
+                        if (note && (nowBoot - Number(note.createdAt || nowBoot)) < STATUS_TTL_MS) {
+                            global.koveoNotesMap.set(phone, note);
+                        }
+                    });
+                }
+                console.log(`📂 Restored ${global.koveoStatusesMap.size} status threads & ${global.koveoNotesMap.size} active notes from disk.`);
+            }
+        } catch (e) {}
+    }
+
+    // Non-blocking debounced async disk write (Metadata only — zero heavy Base64 on disk)
+    const scheduleSaveSignalsToDisk = () => {
+        if (global._signalsSaveTimer) clearTimeout(global._signalsSaveTimer);
+        global._signalsSaveTimer = setTimeout(() => {
+            const statusesObj = {};
+            const notesObj = {};
+            global.koveoStatusesMap.forEach((v, k) => { statusesObj[k] = v; });
+            global.koveoNotesMap.forEach((v, k) => { notesObj[k] = v; });
+            fs.promises.writeFile(SIGNALS_DB_FILE, JSON.stringify({ statuses: statusesObj, notes: notesObj }), 'utf8').catch(() => {});
+        }, 1500);
+    };
+
+    const setServerStatusMedia = (mediaId, data) => {
+        if (!mediaId || !data) return;
+        if (global.koveoStatusMediaMap.has(mediaId)) global.koveoStatusMediaMap.delete(mediaId);
+        global.koveoStatusMediaMap.set(mediaId, data);
+        while (global.koveoStatusMediaMap.size > MAX_SERVER_MEDIA_BLOBS) {
+            const oldestKey = global.koveoStatusMediaMap.keys().next().value;
+            global.koveoStatusMediaMap.delete(oldestKey);
+        }
+    };
 
     const pruneExpiredServerStatuses = () => {
         const now = Date.now();
@@ -1224,9 +1275,9 @@ io.on('connection', (socket) => {
         const statusId = statusData.id || ('st_' + now + '_' + crypto.randomBytes(3).toString('hex'));
         const mediaId = statusData.mediaId || null;
 
-        // Store heavy media in RAM map if provided, and strip from broadcast metadata
+        // Store heavy media in LRU-capped RAM map if provided, and strip from broadcast metadata
         if (mediaId && statusData.mediaData) {
-            global.koveoStatusMediaMap.set(mediaId, statusData.mediaData);
+            setServerStatusMedia(mediaId, statusData.mediaData);
         }
 
         const cleanStatus = {
@@ -1245,6 +1296,10 @@ io.on('connection', (socket) => {
             content: statusData.mediaType === 'text' ? String(statusData.content || '') : '',
             caption: String(statusData.caption || ''),
             mediaType: statusData.mediaType || 'text',
+            durationSec: Number(statusData.durationSec) || 0,
+            trimStartSec: Number(statusData.trimStartSec) || 0,
+            trimEndSec: Number(statusData.trimEndSec) || 0,
+            muteVideo: !!statusData.muteVideo,
             music: statusData.music || null,
             time: statusData.time || 'Just now',
             createdAt: statusData.createdAt || now,
@@ -1256,7 +1311,8 @@ io.on('connection', (socket) => {
 
         const existingList = global.koveoStatusesMap.get(ownerPhone) || [];
         existingList.push(cleanStatus);
-        global.koveoStatusesMap.set(ownerPhone, existingList.slice(-30)); // Max 30 active segments per user
+        global.koveoStatusesMap.set(ownerPhone, existingList.slice(-30));
+        scheduleSaveSignalsToDisk();
 
         // Respect Status Privacy (all / except / only) when broadcasting
         cleanStatus.privacy = statusData.privacy || { mode: 'all', phones: [] };
@@ -1285,11 +1341,62 @@ io.on('connection', (socket) => {
         if (typeof callback === 'function') callback({ success: true, status: cleanStatus });
     });
 
-    // 2. Fetch Heavy Status Media On-Demand (Lazy Load for Photo/Video Status)
-    socket.on('fetch_status_media', (mediaId, callback) => {
+    // 2. Fetch Heavy Status Media On-Demand (Server LRU RAM -> Owner Phone P2P Relay Fallback)
+    socket.on('fetch_status_media', (payload, callback) => {
         if (typeof callback !== 'function') return;
-        const data = mediaId ? global.koveoStatusMediaMap.get(mediaId) : null;
-        callback({ success: !!data, mediaId, data: data || null });
+        const mediaId = typeof payload === 'object' ? payload?.mediaId : payload;
+        let ownerPhone = typeof payload === 'object' && payload?.ownerPhone
+            ? normalizeServerPhone(payload.ownerPhone)
+            : '';
+
+        if (!mediaId) return callback({ success: false, mediaId: null, data: null });
+
+        const cached = global.koveoStatusMediaMap.get(mediaId);
+        if (cached) {
+            return callback({ success: true, mediaId, data: cached });
+        }
+
+        // Resolve ownerPhone from metadata map if caller didn't pass it
+        if (!ownerPhone) {
+            global.koveoStatusesMap.forEach((list, pKey) => {
+                if (!ownerPhone && Array.isArray(list) && list.some(s => s.mediaId === mediaId)) {
+                    ownerPhone = pKey;
+                }
+            });
+        }
+
+        const { sockIds: ownerSocks } = ownerPhone ? getAllSocketsForPhone(ownerPhone) : { sockIds: [] };
+        if (ownerSocks.length === 0) {
+            return callback({ success: false, mediaId, data: null });
+        }
+
+        const reqId = 'mrel_' + Date.now() + '_' + crypto.randomBytes(3).toString('hex');
+        const timeout = setTimeout(() => {
+            const entry = global.pendingMediaRelays.get(reqId);
+            if (entry) {
+                global.pendingMediaRelays.delete(reqId);
+                entry.cb({ success: false, mediaId, data: null });
+            }
+        }, 5500);
+
+        global.pendingMediaRelays.set(reqId, { cb: callback, timeout, mediaId });
+        io.to(ownerSocks[0]).emit('request_owner_status_media', { mediaId, reqId });
+    });
+
+    // Owner phone streams requested media back from IndexedDB -> cached in LRU & delivered to viewer
+    socket.on('provide_owner_status_media', (pkt) => {
+        if (!socket.isAuthenticated || !pkt?.reqId) return;
+        const entry = global.pendingMediaRelays.get(pkt.reqId);
+        if (!entry) return;
+        clearTimeout(entry.timeout);
+        global.pendingMediaRelays.delete(pkt.reqId);
+
+        if (pkt.data && entry.mediaId) {
+            setServerStatusMedia(entry.mediaId, pkt.data);
+            entry.cb({ success: true, mediaId: entry.mediaId, data: pkt.data });
+        } else {
+            entry.cb({ success: false, mediaId: entry.mediaId, data: null });
+        }
     });
 
     // 3. Sync All Active (<24h) Statuses on Login / Refresh (Respects Privacy!)
@@ -1365,6 +1472,7 @@ io.on('connection', (socket) => {
         if (targetSt) {
             if (!Array.isArray(targetSt.views)) targetSt.views = [];
             let vEntry = targetSt.views.find(v => v.phone === likerPhone);
+            const reactEmoji = String(data.reactionEmoji || '❤️').slice(0, 8);
             if (!vEntry) {
                 vEntry = {
                     phone: likerPhone,
@@ -1372,11 +1480,13 @@ io.on('connection', (socket) => {
                     dpUrl: data.likerDp || likerProfile.dpUrl || '',
                     viewedAt: Date.now(),
                     time: 'Just now',
-                    liked: true
+                    liked: true,
+                    reactionEmoji: reactEmoji
                 };
                 targetSt.views.push(vEntry);
             } else {
                 vEntry.liked = true;
+                vEntry.reactionEmoji = reactEmoji;
             }
             const { sockIds: ownerSocks } = getAllSocketsForPhone(ownerPhone);
             ownerSocks.forEach(sId => io.to(sId).emit('status_view_update', {
@@ -1400,6 +1510,7 @@ io.on('connection', (socket) => {
         const updated = list.filter(s => s.id !== data.statusId);
         if (updated.length === 0) global.koveoStatusesMap.delete(ownerPhone);
         else global.koveoStatusesMap.set(ownerPhone, updated);
+        scheduleSaveSignalsToDisk();
 
         io.emit('status_deleted', { ownerPhone, statusId: data.statusId });
         if (typeof callback === 'function') callback({ success: true });
@@ -1529,9 +1640,10 @@ io.on('connection', (socket) => {
         if (typeof callback === 'function') callback({ success: true, liked: isNowLiked, likes: targetNote.likes });
     });
 
-    socket.on('request_active_notes', () => {
+    const emitActiveNotesForSocket = () => {
         const now = Date.now();
         const viewerPhone = normalizeServerPhone(socket.userPhone || '');
+        if (!viewerPhone) return;
         const bundle = {};
         global.koveoNotesMap.forEach((n, pKey) => {
             if ((now - (n.createdAt || now)) < STATUS_TTL_MS) {
@@ -1541,13 +1653,121 @@ io.on('connection', (socket) => {
             }
         });
         socket.emit('active_notes_bundle', bundle);
+    };
+
+    socket.on('request_active_notes', emitActiveNotesForSocket);
+
+    socket.on('auth_login', () => {
+        setTimeout(() => {
+            if (socket.isAuthenticated && socket.userPhone) emitActiveNotesForSocket();
+        }, 300);
     });
 
     socket.on('delete_note', () => {
         if (!socket.isAuthenticated || !socket.userPhone) return;
         const ownerPhone = normalizeServerPhone(socket.userPhone);
         global.koveoNotesMap.delete(ownerPhone);
+        scheduleSaveSignalsToDisk();
         io.emit('note_deleted', { ownerPhone });
+    });
+
+    // 🔄 SELF-HEALING ZERO-DB REHYDRATION: Restores active <24h metadata silently after Render restart
+    socket.on('rehydrate_my_signals', (payload) => {
+        if (!socket.isAuthenticated || !socket.userPhone || !payload) return;
+        const ownerPhone = normalizeServerPhone(socket.userPhone);
+        const ownerProfile = registeredUsers.get(ownerPhone) || {};
+        const now = Date.now();
+        let didRestoreAnything = false;
+
+        if (Array.isArray(payload.statuses) && payload.statuses.length > 0) {
+            const existingList = global.koveoStatusesMap.get(ownerPhone) || [];
+            const existingIds = new Set(existingList.map(s => s.id));
+            const restoredItems = [];
+
+            payload.statuses.slice(-20).forEach(st => {
+                if (!st || !st.id || existingIds.has(st.id)) return;
+                const created = Number(st.createdAt || st.receivedAt || 0);
+                if (!created || (now - created) >= STATUS_TTL_MS) return;
+
+                const cleanSt = {
+                    id: st.id,
+                    mediaId: st.mediaId || null,
+                    ownerPhone,
+                    name: st.name || ownerProfile.name || ownerPhone,
+                    dpUrl: st.dpUrl || ownerProfile.dpUrl || '',
+                    bg: st.bg || '#00d4ff',
+                    fontFamily: st.fontFamily || 'Inter, sans-serif',
+                    textColor: st.textColor || '#ffffff',
+                    textAlign: st.textAlign || 'center',
+                    fontSize: st.fontSize || '28px',
+                    textBgStyle: st.textBgStyle || 'none',
+                    storyOverlays: Array.isArray(st.storyOverlays) ? st.storyOverlays.slice(0, 20) : [],
+                    content: st.mediaType === 'text' ? String(st.content || '') : '',
+                    caption: String(st.caption || ''),
+                    mediaType: st.mediaType || 'text',
+                    durationSec: Number(st.durationSec) || 0,
+                    trimStartSec: Number(st.trimStartSec) || 0,
+                    trimEndSec: Number(st.trimEndSec) || 0,
+                    muteVideo: !!st.muteVideo,
+                    music: st.music || null,
+                    privacy: st.privacy || { mode: 'all', phones: [] },
+                    time: st.time || 'Active',
+                    createdAt: created,
+                    receivedAt: created,
+                    expiresAt: created + STATUS_TTL_MS,
+                    views: Array.isArray(st.views) ? st.views : [],
+                    likes: Array.isArray(st.likes) ? st.likes : []
+                };
+                existingList.push(cleanSt);
+                existingIds.add(cleanSt.id);
+                restoredItems.push(cleanSt);
+            });
+
+            if (restoredItems.length > 0) {
+                global.koveoStatusesMap.set(ownerPhone, existingList.slice(-30));
+                didRestoreAnything = true;
+                restoredItems.forEach(st => {
+                    const p = st.privacy || { mode: 'all', phones: [] };
+                    const pList = Array.isArray(p.phones) ? p.phones.map(normalizeServerPhone) : [];
+                    io.sockets.sockets.forEach((peerSock) => {
+                        if (peerSock.id === socket.id || !peerSock.connected || !peerSock.userPhone) return;
+                        const v = normalizeServerPhone(peerSock.userPhone);
+                        const allowed = v === ownerPhone || p.mode === 'all'
+                            || (p.mode === 'except' && !pList.includes(v))
+                            || (p.mode === 'only' && pList.includes(v));
+                        if (allowed) peerSock.emit('receive_status_update', st);
+                    });
+                });
+            }
+        }
+
+        if (payload.note && typeof payload.note === 'object') {
+            const n = payload.note;
+            const created = Number(n.createdAt || 0);
+            const serverNote = global.koveoNotesMap.get(ownerPhone);
+            if (created && (now - created) < STATUS_TTL_MS && (!serverNote || created > Number(serverNote.createdAt || 0))) {
+                const priv = n.privacy && n.privacy.mode === 'selected'
+                    ? { mode: 'selected', phones: (n.privacy.phones || []).map(normalizeServerPhone).filter(Boolean) }
+                    : { mode: 'all', phones: [] };
+                const cleanNote = {
+                    ownerPhone,
+                    name: n.name || ownerProfile.name || ownerPhone,
+                    dpUrl: n.dpUrl || ownerProfile.dpUrl || '',
+                    text: String(n.text || '').slice(0, 60),
+                    themeId: n.themeId || 'glass',
+                    music: n.music || null,
+                    privacy: priv,
+                    likes: Array.isArray(n.likes) ? n.likes : [],
+                    createdAt: created,
+                    expiresAt: created + STATUS_TTL_MS
+                };
+                global.koveoNotesMap.set(ownerPhone, cleanNote);
+                syncNoteVisibilityAcrossSockets(cleanNote, socket.id);
+                didRestoreAnything = true;
+            }
+        }
+
+        if (didRestoreAnything) scheduleSaveSignalsToDisk();
     });
 
     // ==========================================
@@ -1848,27 +2068,39 @@ setInterval(() => {
     }
 }, 30 * 60 * 1000);
 
-// 🧹 60-Second Strict 24-Hour Status Auto-Expiry Sweep
+// 🧹 60-Second Strict 24-Hour Status & Notes Auto-Expiry Sweep
 setInterval(() => {
-    if (!global.koveoStatusesMap) return;
     const now = Date.now();
     const ttl = 24 * 60 * 60 * 1000;
-    global.koveoStatusesMap.forEach((list, phoneKey) => {
-        const remaining = [];
-        list.forEach(st => {
-            const isExpired = (now - (st.createdAt || st.receivedAt || now)) >= ttl || (st.expiresAt && now >= st.expiresAt);
-            if (isExpired) {
-                if (st.mediaId && global.koveoStatusMediaMap) {
-                    global.koveoStatusMediaMap.delete(st.mediaId);
+
+    if (global.koveoStatusesMap) {
+        global.koveoStatusesMap.forEach((list, phoneKey) => {
+            const remaining = [];
+            list.forEach(st => {
+                const isExpired = (now - (st.createdAt || st.receivedAt || now)) >= ttl || (st.expiresAt && now >= st.expiresAt);
+                if (isExpired) {
+                    if (st.mediaId && global.koveoStatusMediaMap) {
+                        global.koveoStatusMediaMap.delete(st.mediaId);
+                    }
+                    io.emit('status_deleted', { ownerPhone: phoneKey, statusId: st.id, expired: true });
+                } else {
+                    remaining.push(st);
                 }
-                io.emit('status_deleted', { ownerPhone: phoneKey, statusId: st.id, expired: true });
-            } else {
-                remaining.push(st);
+            });
+            if (remaining.length === 0) global.koveoStatusesMap.delete(phoneKey);
+            else global.koveoStatusesMap.set(phoneKey, remaining);
+        });
+    }
+
+    if (global.koveoNotesMap) {
+        global.koveoNotesMap.forEach((note, ownerPhone) => {
+            const isExpired = (now - (note.createdAt || now)) >= ttl || (note.expiresAt && now >= note.expiresAt);
+            if (isExpired) {
+                global.koveoNotesMap.delete(ownerPhone);
+                io.emit('note_deleted', { ownerPhone, expired: true });
             }
         });
-        if (remaining.length === 0) global.koveoStatusesMap.delete(phoneKey);
-        else global.koveoStatusesMap.set(phoneKey, remaining);
-    });
+    }
 }, 60 * 1000);
 
 const PORT = process.env.PORT || 3000;
