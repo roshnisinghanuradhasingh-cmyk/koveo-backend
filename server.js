@@ -32,6 +32,94 @@ try {
 
 const app = express();
 app.use(cors());
+
+// 🎵 KOVEO SOUND LIGHTWEIGHT JSON SEARCH PROXY (Zero Audio Bandwidth — Metadata Only + 5-Min Cache)
+const musicSearchCache = new Map();
+app.get('/api/music/search', async (req, res) => {
+    const q = String(req.query.q || '').trim().slice(0, 80);
+    if (!q) return res.json({ results: [] });
+
+    const cacheKey = q.toLowerCase();
+    const cached = musicSearchCache.get(cacheKey);
+    if (cached && (Date.now() - cached.ts) < 5 * 60 * 1000) {
+        return res.json({ results: cached.data, cached: true });
+    }
+
+    const fetchWithTimeout = async (url, ms = 4500) => {
+        const ctrl = new AbortController();
+        const t = setTimeout(() => ctrl.abort(), ms);
+        try {
+            const r = await fetch(url, { signal: ctrl.signal, headers: { 'User-Agent': 'KoveoSound/1.0' } });
+            return r.ok ? await r.json() : null;
+        } catch (e) {
+            return null;
+        } finally {
+            clearTimeout(t);
+        }
+    };
+
+    let results = [];
+    const saavnUrls = [
+        `https://saavn.dev/api/search/songs?query=${encodeURIComponent(q)}&limit=20`,
+        `https://jiosaavn-api-privatecvc2.vercel.app/search/songs?query=${encodeURIComponent(q)}&limit=20`
+    ];
+
+    for (const u of saavnUrls) {
+        const json = await fetchWithTimeout(u);
+        const list = json?.data?.results || json?.results || [];
+        if (Array.isArray(list) && list.length > 0) {
+            results = list.map(item => {
+                const dlArr = Array.isArray(item.downloadUrl) ? item.downloadUrl : [];
+                const bestDl = dlArr.find(x => x.quality === '320kbps') || dlArr.find(x => x.quality === '160kbps') || dlArr[dlArr.length - 1];
+                const audioUrl = bestDl?.url || bestDl?.link || '';
+                const imgArr = Array.isArray(item.image) ? item.image : [];
+                const cover = imgArr[imgArr.length - 1]?.url || imgArr[imgArr.length - 1]?.link || '';
+                const artist = Array.isArray(item.artists?.primary)
+                    ? item.artists.primary.map(a => a.name).join(', ')
+                    : (item.primaryArtists || 'Unknown Artist');
+                if (!audioUrl) return null;
+                return {
+                    id: 'sv_' + (item.id || Math.random().toString(36).slice(2)),
+                    title: String(item.name || item.title || 'Untitled'),
+                    artist: String(artist),
+                    album: String(item.album?.name || item.album || 'Single'),
+                    duration: Number(item.duration) || 0,
+                    cover,
+                    audioUrl,
+                    isLocal: false,
+                    source: 'HD'
+                };
+            }).filter(Boolean);
+            if (results.length > 0) break;
+        }
+    }
+
+    if (results.length === 0) {
+        const itJson = await fetchWithTimeout(`https://itunes.apple.com/search?term=${encodeURIComponent(q)}&media=music&entity=song&country=IN&limit=20`);
+        if (itJson && Array.isArray(itJson.results)) {
+            results = itJson.results.filter(r => r.previewUrl).map(r => ({
+                id: 'it_' + r.trackId,
+                title: r.trackName || 'Track',
+                artist: r.artistName || 'Artist',
+                album: r.collectionName || 'Single',
+                duration: Math.round((r.trackTimeMillis || 30000) / 1000),
+                cover: (r.artworkUrl100 || '').replace('100x100bb', '400x400bb'),
+                audioUrl: r.previewUrl,
+                isLocal: false,
+                source: 'Preview'
+            }));
+        }
+    }
+
+    if (results.length > 0) {
+        musicSearchCache.set(cacheKey, { ts: Date.now(), data: results });
+        if (musicSearchCache.size > 80) {
+            musicSearchCache.delete(musicSearchCache.keys().next().value);
+        }
+    }
+    res.json({ results });
+});
+
 const server = http.createServer(app);
 
 // 🚀 50MB Buffer Limit so Base64 Voice Notes & HD Photos never get dropped by Socket.io!
@@ -75,26 +163,71 @@ const loadPersistentUsers = () => {
     }
 };
 
+const SERVER_BOOT_TS = Date.now();
+const MAX_SERVER_AVATAR_LRU = 150;
+const MAX_DIRECTORY_HINTS = 120000;
+let _usersSaveTimer = null;
+
+if (!global.koveoAvatarLru) global.koveoAvatarLru = new Map(); // phone -> Base64 DP (strict LRU RAM cap)
+
+const setServerAvatarLru = (phone, dpUrl) => {
+    if (!phone || typeof dpUrl !== 'string' || !dpUrl) return;
+    if (dpUrl.length > 65000) return;
+    if (global.koveoAvatarLru.has(phone)) global.koveoAvatarLru.delete(phone);
+    global.koveoAvatarLru.set(phone, dpUrl);
+    while (global.koveoAvatarLru.size > MAX_SERVER_AVATAR_LRU) {
+        const oldest = global.koveoAvatarLru.keys().next().value;
+        global.koveoAvatarLru.delete(oldest);
+    }
+};
+
+const getServerAvatarLru = (phone, uData = null) => {
+    const cached = global.koveoAvatarLru.get(phone);
+    if (cached) {
+        // Refresh LRU recency
+        global.koveoAvatarLru.delete(phone);
+        global.koveoAvatarLru.set(phone, cached);
+        return cached;
+    }
+    return (uData && typeof uData.dpUrl === 'string' && uData.dpUrl) ? uData.dpUrl : '';
+};
+
+// Atomic Crash-Safe Writer: writes to .tmp file first, then atomically renames (zero half-written corrupt JSON)
 const savePersistentUsers = () => {
-    try {
-        const obj = {};
-        registeredUsers.forEach((val, key) => {
-            obj[key] = {
-                phone: val.phone || key,
-                name: val.name || 'Koveo User',
-                bio: val.bio || 'Hey there! I am using Koveo.',
-                dpUrl: val.dpUrl || '',
-                dpBg: val.dpBg || '00d4ff',
-                fcmToken: val.fcmToken || null,
-                primaryDeviceId: val.primaryDeviceId || null,
-                hardwarePublicKey: val.hardwarePublicKey || null,
-                apkCertHash: val.apkCertHash || null,
-                sessionTokens: Array.from(val.sessionTokens || []).slice(-10),
-                last_seen: val.last_seen || Date.now()
-            };
-        });
-        fs.writeFileSync(USERS_DB_FILE, JSON.stringify(obj, null, 2), 'utf8');
-    } catch (e) {}
+    if (_usersSaveTimer) clearTimeout(_usersSaveTimer);
+    _usersSaveTimer = setTimeout(async () => {
+        try {
+            const obj = {};
+            registeredUsers.forEach((val, key) => {
+                if (!val) return;
+                // Offload heavy Base64 DP to RAM LRU so disk & main Map stay ultra-light for 1L+ users
+                if (typeof val.dpUrl === 'string' && val.dpUrl.startsWith('data:image')) {
+                    setServerAvatarLru(key, val.dpUrl);
+                    val.hasDp = true;
+                    val.dpUrl = '';
+                }
+                const lightDp = (typeof val.dpUrl === 'string' && val.dpUrl.startsWith('http')) ? val.dpUrl : '';
+                obj[key] = {
+                    phone: val.phone || key,
+                    name: String(val.name || 'Koveo User').slice(0, 48),
+                    bio: String(val.bio || 'Hey there! I am using Koveo.').slice(0, 120),
+                    dpUrl: lightDp,
+                    hasDp: !!(val.hasDp || global.koveoAvatarLru.has(key)),
+                    dpBg: val.dpBg || '00d4ff',
+                    fcmToken: val.fcmToken || null,
+                    primaryDeviceId: val.primaryDeviceId || null,
+                    hardwarePublicKey: val.hardwarePublicKey || null,
+                    apkCertHash: val.apkCertHash || null,
+                    isDirectoryHint: !!val.isDirectoryHint,
+                    sessionTokens: Array.from(val.sessionTokens || []).slice(-6),
+                    last_seen: val.last_seen || Date.now()
+                };
+            });
+            const tmpPath = USERS_DB_FILE + '.tmp';
+            await fs.promises.writeFile(tmpPath, JSON.stringify(obj), 'utf8');
+            await fs.promises.rename(tmpPath, USERS_DB_FILE);
+        } catch (e) {}
+    }, 1500);
 };
 loadPersistentUsers();
 
@@ -295,6 +428,7 @@ io.on('connection', (socket) => {
         const sessionToken = 'KVT_' + crypto.randomBytes(32).toString('hex');
         prev.sessionTokens = new Set([...(prev.sessionTokens || []), sessionToken]);
         prev.primaryDeviceId = data?.deviceId || prev.primaryDeviceId;
+        prev.isDirectoryHint = false;
         if (data?.publicKey) prev.hardwarePublicKey = data.publicKey;
         if (data?.apkCertHash && data.apkCertHash !== 'web') prev.apkCertHash = data.apkCertHash;
 
@@ -444,19 +578,23 @@ io.on('connection', (socket) => {
         const isHardwareTeeToken = (clientToken.startsWith('KVT_HW_') || clientToken.startsWith('KVT_')) && clientToken.length >= 30 && !!rawDevId;
         const isEphemeralPairingChannel = cleanPhone.startsWith('+919999') && String(rawDevId || '').startsWith('pair_listener_');
 
-        if (!existingUser && !isHardwareTeeToken && !isEphemeralPairingChannel) {
+        const needsFullRegistration = !existingUser || !!existingUser.isDirectoryHint;
+        if (needsFullRegistration && !isHardwareTeeToken && !isEphemeralPairingChannel) {
             console.warn(`🚨 BLOCKED UNVERIFIED NUMBER LOGIN: ${cleanPhone}`);
             socket.emit('force_logout', { reason: 'Number not verified via Hardware SIM. Please log in properly.' });
             return;
         }
-        if (!existingUser && (isHardwareTeeToken || isEphemeralPairingChannel)) {
+        if (needsFullRegistration && (isHardwareTeeToken || isEphemeralPairingChannel)) {
+            const hintPrev = existingUser || {};
             existingUser = {
                 phone: cleanPhone,
-                name: data.name || 'Koveo User',
-                bio: data.bio || 'Hey there! I am using Koveo.',
-                dpUrl: data.dpUrl || '',
+                name: data.name || hintPrev.name || 'Koveo User',
+                bio: data.bio || hintPrev.bio || 'Hey there! I am using Koveo.',
+                dpUrl: data.dpUrl || hintPrev.dpUrl || '',
+                dpBg: data.dpBg || hintPrev.dpBg || '00d4ff',
                 primaryDeviceId: rawDevId,
                 hardwarePublicKey: data.hardwarePublicKey || null,
+                isDirectoryHint: false,
                 sessionTokens: new Set(clientToken ? [clientToken] : []),
                 last_seen: Date.now()
             };
@@ -509,12 +647,14 @@ io.on('connection', (socket) => {
 
         const prevData = registeredUsers.get(cleanPhone) || {};
         registeredUsers.set(cleanPhone, {
+            ...prevData,
             phone: cleanPhone,
             name: data.name || prevData.name || 'Koveo User',
             bio: data.bio || prevData.bio || 'Hey there! I am using Koveo.',
             dpUrl: data.dpUrl || prevData.dpUrl || `https://ui-avatars.com/api/?name=${encodeURIComponent(data.name || 'User')}&background=00d4ff&color=000`,
             dpBg: data.dpBg || prevData.dpBg || '00d4ff',
             fcmToken: data.fcmToken || prevData.fcmToken || null,
+            isDirectoryHint: false,
             sessionTokens: prevData.sessionTokens || new Set(),
             last_seen: Date.now()
         });
@@ -578,49 +718,140 @@ io.on('connection', (socket) => {
         });
     });
 
-    // 🌟 NEW: INSTANT SUGGESTIONS OF USERS ALREADY ON KOVEO (With DP & Online Status)
-    socket.on('get_koveo_suggestions', () => {
-        const myPhone = socket.userPhone;
-        const suggestions = [];
-        registeredUsers.forEach((uData, phoneKey) => {
-            if (phoneKey !== myPhone) {
-                suggestions.push({
-                    phone: phoneKey,
-                    name: uData.name,
-                    bio: uData.bio,
-                    dpUrl: uData.dpUrl,
-                    dpBg: uData.dpBg || '00d4ff',
-                    isOnline: connectedUsers.has(phoneKey),
-                    last_seen: uData.last_seen
-                });
-            }
+    // 🔄 ZERO-DB DISTRIBUTED DIRECTORY REHYDRATION (Bounded & RAM-Safe)
+    socket.on('rehydrate_directory_hints', (hintsList) => {
+        if (!socket.isAuthenticated || !socket.userPhone || !Array.isArray(hintsList)) return;
+        if (registeredUsers.size >= MAX_DIRECTORY_HINTS) return;
+        let added = 0;
+        hintsList.slice(0, 150).forEach(h => {
+            if (!h || !h.phone) return;
+            const d = String(h.phone).replace(/\D/g, '').slice(-10);
+            if (d.length !== 10 || !/^[6-9]\d{9}$/.test(d)) return;
+            const norm = '+91' + d;
+            if (registeredUsers.has(norm)) return;
+
+            registeredUsers.set(norm, {
+                phone: norm,
+                name: String(h.name || norm).slice(0, 48),
+                bio: String(h.bio || 'Available on Koveo').slice(0, 120),
+                dpUrl: '',
+                hasDp: false,
+                dpBg: h.dpBg || '00d4ff',
+                fcmToken: null,
+                primaryDeviceId: null,
+                hardwarePublicKey: null,
+                apkCertHash: null,
+                isDirectoryHint: true,
+                sessionTokens: new Set(),
+                last_seen: Number(h.last_seen) || Date.now()
+            });
+            added++;
         });
-        socket.emit('koveo_suggestions_list', suggestions);
+        if (added > 0) savePersistentUsers();
     });
 
-    // ✅ ON-DEMAND CONTACT VERIFICATION & DP FETCH (Used by checkAndOpenChat)
+    // ⚡ O(1) CHUNKED PRIVACY CONTACT SYNC (Handles 10,000+ phonebook numbers in <2ms, sends slim metadata only)
+    socket.on('sync_contacts_v2', (digitChunk, callback) => {
+        if (typeof callback !== 'function') return;
+        if (!Array.isArray(digitChunk)) return callback({ matched: [], serverUptimeMs: Date.now() - SERVER_BOOT_TS });
+
+        const myPhone = normalizeServerPhone(socket.userPhone || '');
+        const matched = [];
+        const limit = Math.min(digitChunk.length, 300);
+
+        for (let i = 0; i < limit; i++) {
+            const d = String(digitChunk[i] || '').replace(/\D/g, '').slice(-10);
+            if (d.length !== 10 || !/^[6-9]\d{9}$/.test(d)) continue;
+            const norm = '+91' + d;
+            if (norm === myPhone) continue;
+
+            const uData = registeredUsers.get(norm);
+            if (uData) {
+                matched.push({
+                    phone: norm,
+                    name: uData.name || norm,
+                    bio: uData.bio || 'Available on Koveo',
+                    dpBg: uData.dpBg || '00d4ff',
+                    hasDp: !!(uData.hasDp || global.koveoAvatarLru.has(norm) || (uData.dpUrl && uData.dpUrl.length > 0)),
+                    isOnline: connectedUsers.has(norm),
+                    last_seen: uData.last_seen || 0
+                });
+            }
+        }
+        callback({ matched, serverUptimeMs: Date.now() - SERVER_BOOT_TS });
+    });
+
+    // 🖼️ LAZY BATCHED AVATAR FETCHER (Max 15 visible contacts per request — keeps RAM & bandwidth tiny)
+    socket.on('fetch_contacts_dp_batch', (phonesList, callback) => {
+        if (typeof callback !== 'function') return;
+        if (!Array.isArray(phonesList)) return callback({});
+        const out = {};
+        const limit = Math.min(phonesList.length, 15);
+        for (let i = 0; i < limit; i++) {
+            const d = String(phonesList[i] || '').replace(/\D/g, '').slice(-10);
+            if (d.length !== 10) continue;
+            const norm = '+91' + d;
+            const uData = registeredUsers.get(norm);
+            const dp = getServerAvatarLru(norm, uData);
+            if (dp) out[norm] = dp;
+        }
+        callback(out);
+    });
+
+    // 🌟 SCALABLE SUGGESTIONS (Hard-capped at 25 active/recent peers — never floods client!)
+    socket.on('get_koveo_suggestions', () => {
+        const myPhone = normalizeServerPhone(socket.userPhone || '');
+        const onlineSlice = [];
+        const recentSlice = [];
+
+        for (const [phoneKey, uData] of registeredUsers.entries()) {
+            if (phoneKey === myPhone || phoneKey.startsWith('+919999')) continue;
+            const isOn = connectedUsers.has(phoneKey);
+            const item = {
+                phone: phoneKey,
+                name: uData.name,
+                bio: uData.bio,
+                dpBg: uData.dpBg || '00d4ff',
+                hasDp: !!(uData.hasDp || global.koveoAvatarLru.has(phoneKey)),
+                isOnline: isOn,
+                last_seen: uData.last_seen || 0
+            };
+            if (isOn) {
+                onlineSlice.push(item);
+                if (onlineSlice.length >= 25) break;
+            } else if (recentSlice.length < 25) {
+                recentSlice.push(item);
+            }
+        }
+
+        const finalList = [...onlineSlice, ...recentSlice].slice(0, 25);
+        socket.emit('koveo_suggestions_list', finalList);
+    });
+
+    // ✅ O(1) ON-DEMAND CONTACT VERIFICATION & DP FETCH
     socket.on('check_user_exists', (phoneQuery, callback) => {
         const queryDigits = String(phoneQuery || '').replace(/\D/g, '').slice(-10);
         let matchedUser = null;
 
-        registeredUsers.forEach((uData, regPhone) => {
-            const regDigits = String(regPhone).replace(/\D/g, '').slice(-10);
-            if (queryDigits.length >= 5 && regDigits === queryDigits) {
+        if (queryDigits.length === 10) {
+            const directKey = '+91' + queryDigits;
+            const uData = registeredUsers.get(directKey);
+            if (uData) {
                 matchedUser = {
                     exists: true,
-                    phone: regPhone,
+                    phone: directKey,
                     name: uData.name,
                     bio: uData.bio || 'Available on Koveo',
-                    dpUrl: uData.dpUrl || null,
+                    dpUrl: getServerAvatarLru(directKey, uData) || null,
                     dpBg: uData.dpBg || '00d4ff',
-                    isOnline: connectedUsers.has(regPhone)
+                    isOnline: connectedUsers.has(directKey)
                 };
             }
-        });
+        }
 
         if (typeof callback === 'function') {
             if (matchedUser) callback(matchedUser);
-            else callback({ exists: false });
+            else callback({ exists: false, serverUptimeMs: Date.now() - SERVER_BOOT_TS });
         }
     });
 
@@ -709,34 +940,78 @@ io.on('connection', (socket) => {
         return { sockId: foundSock, matchedPhone: foundPhone };
     };
 
-    // 🕒 ZERO-DB 12-HOUR ENCRYPTED RAM QUEUE, ACTION SYNC QUEUE & MISSED CALL QUEUE
+    // 🕒 ZERO-DB ATOMIC DISK-BACKED 12H MESSAGE QUEUE, ACTION QUEUE & RECEIPT LEDGER
+    const QUEUE_DB_FILE = path.join(__dirname, 'koveo_msg_queue_cache.json');
     if (!global.encryptedRamQueue) global.encryptedRamQueue = new Map();
     if (!global.pendingActionQueue) global.pendingActionQueue = new Map();
     if (!global.missedCallsQueue) global.missedCallsQueue = new Map();
+    if (!global.deliveredStatusLedger) global.deliveredStatusLedger = new Map();
+
+    if (!global._msgQueueDiskLoaded) {
+        global._msgQueueDiskLoaded = true;
+        try {
+            if (fs.existsSync(QUEUE_DB_FILE)) {
+                const raw = JSON.parse(fs.readFileSync(QUEUE_DB_FILE, 'utf8') || '{}');
+                const cutoff = Date.now() - (12 * 60 * 60 * 1000);
+                Object.entries(raw.msgs || {}).forEach(([k, list]) => {
+                    const fresh = (Array.isArray(list) ? list : []).filter(m => (m.queuedAt || Date.now()) > cutoff);
+                    if (fresh.length > 0) global.encryptedRamQueue.set(k, fresh);
+                });
+                Object.entries(raw.actions || {}).forEach(([k, list]) => {
+                    const fresh = (Array.isArray(list) ? list : []).filter(a => (a.queuedAt || Date.now()) > cutoff);
+                    if (fresh.length > 0) global.pendingActionQueue.set(k, fresh);
+                });
+                Object.entries(raw.ledger || {}).forEach(([id, st]) => global.deliveredStatusLedger.set(id, st));
+                console.log(`📂 Restored ${global.encryptedRamQueue.size} pending chat queues & ${global.pendingActionQueue.size} receipt queues.`);
+            }
+        } catch (e) {}
+    }
+
+    const scheduleSaveMsgQueues = () => {
+        if (global._msgQueueSaveTimer) clearTimeout(global._msgQueueSaveTimer);
+        global._msgQueueSaveTimer = setTimeout(async () => {
+            try {
+                const msgs = {};
+                global.encryptedRamQueue.forEach((v, k) => {
+                    const light = v.filter(m => String(m.text || '').length <= 250000);
+                    if (light.length > 0) msgs[k] = light;
+                });
+                const actions = {};
+                global.pendingActionQueue.forEach((v, k) => { if (v.length > 0) actions[k] = v; });
+                const ledger = {};
+                Array.from(global.deliveredStatusLedger.entries()).slice(-3000).forEach(([id, st]) => { ledger[id] = st; });
+                const tmp = QUEUE_DB_FILE + '.tmp';
+                await fs.promises.writeFile(tmp, JSON.stringify({ msgs, actions, ledger }), 'utf8');
+                await fs.promises.rename(tmp, QUEUE_DB_FILE);
+            } catch (e) {}
+        }, 1200);
+    };
 
     const flushQueuedMessagesForUser = (userPhone) => {
         const digits = String(userPhone || '').replace(/\D/g, '').slice(-10);
         if (digits.length < 10) return;
 
-        // 1. Flush Queued Encrypted Messages (Keep in queue until client emits 'message_delivered' ACK!)
+        // 1. Flush Queued Encrypted Messages (Wait for device 'message_delivered' ACK before clearing!)
         const qList = global.encryptedRamQueue.get(digits);
         if (qList && qList.length > 0) {
             console.log(`⚡ Flushing ${qList.length} queued encrypted messages to ${userPhone}`);
-            qList.forEach(pkt => {
-                socket.emit('receive_message', pkt);
-                const { sockIds: senderSockets } = getAllSocketsForPhone(pkt.senderId);
-                senderSockets.forEach(sId => {
-                    io.to(sId).emit('message_delivered', { messageId: pkt.id });
-                });
-            });
+            qList.forEach(pkt => socket.emit('receive_message', pkt));
         }
 
-        // 2. Flush Queued Delete-for-Everyone / Edit / Reaction Sync Events!
+        // 2. Flush Queued Delete / Edit / Reaction / Poll / Offline Tick Receipts
         const aList = global.pendingActionQueue.get(digits);
         if (aList && aList.length > 0) {
-            console.log(`🗑️ Flushing ${aList.length} queued message actions (delete/edit) to ${userPhone}`);
-            aList.forEach(act => socket.emit('message_action_sync', act));
+            aList.forEach(act => {
+                if (act.action === 'read_receipt') {
+                    socket.emit('message_read_update', { messageId: act.msgId, readerId: act.readerId, readAt: act.queuedAt });
+                } else if (act.action === 'delivered_receipt') {
+                    socket.emit('message_delivered', { messageId: act.msgId });
+                } else {
+                    socket.emit('message_action_sync', act);
+                }
+            });
             global.pendingActionQueue.delete(digits);
+            scheduleSaveMsgQueues();
         }
 
         // 3. Flush Queued Missed Calls
@@ -747,20 +1022,33 @@ io.on('connection', (socket) => {
         }
     };
 
-    // Trigger queue flush whenever auth_login completes OR client explicitly requests sync on reconnect!
     socket.on('auth_login', () => {
         setTimeout(() => {
-            if (socket.userPhone) flushQueuedMessagesForUser(socket.userPhone);
-        }, 120);
-        setTimeout(() => {
-            if (socket.userPhone) flushQueuedMessagesForUser(socket.userPhone);
-        }, 800);
+            if (socket.isAuthenticated && socket.userPhone) flushQueuedMessagesForUser(socket.userPhone);
+        }, 180);
     });
 
     socket.on('request_offline_sync', () => {
-        // 🛑 ZERO-TRUST LOCK: Never allow unauthenticated sockets to drain another user's message queue!
         if (!socket.isAuthenticated || !socket.userPhone) return;
         flushQueuedMessagesForUser(socket.userPhone);
+    });
+
+    socket.on('user_woke_up', () => {
+        if (!socket.isAuthenticated || !socket.userPhone) return;
+        const cleanPhone = normalizeServerPhone(socket.userPhone);
+        connectedUsers.set(cleanPhone, socket.id);
+        flushQueuedMessagesForUser(cleanPhone);
+    });
+
+    socket.on('check_peer_presence', (rawTarget, callback) => {
+        if (typeof callback !== 'function') return;
+        const { sockIds, matchedPhone } = getAllSocketsForPhone(rawTarget);
+        const uData = registeredUsers.get(matchedPhone) || {};
+        callback({
+            phone: matchedPhone,
+            isOnline: sockIds.length > 0,
+            last_seen: uData.last_seen || null
+        });
     });
 
     // ==========================================
@@ -974,13 +1262,14 @@ io.on('connection', (socket) => {
         console.log(`💬 MSG ROUTE: From ${senderNorm} -> To ${matchedPhone} (Active Receiver Sockets: ${receiverSockets.length})`);
         data.receiverId = matchedPhone;
 
-        // 1. Store in RAM Queue until at least 1 receiver device ACKs delivery
+        // 1. Store in Atomic Queue until receiver device ACKs delivery
         const recDigits = String(matchedPhone || '').replace(/\D/g, '').slice(-10);
         if (recDigits.length === 10) {
             const existingQ = global.encryptedRamQueue.get(recDigits) || [];
             if (!existingQ.some(m => m.id === data.id)) {
                 existingQ.push({ ...data, queuedAt: Date.now() });
                 global.encryptedRamQueue.set(recDigits, existingQ.slice(-100));
+                scheduleSaveMsgQueues();
             }
         }
 
@@ -1052,7 +1341,6 @@ io.on('connection', (socket) => {
         callback(statuses);
     });
 
-    // ✔️✔️ MULTI-DEVICE BULLETPROOF DELIVERY RECEIPT RELAY (Never deletes until ALL linked devices receive it!)
     socket.on('message_delivered', (data) => {
         if (!data || !data.messageId) return;
         if (global.deliveredStatusLedger.get(data.messageId) !== 'read') {
@@ -1071,22 +1359,35 @@ io.on('connection', (socket) => {
                 if (m.id !== data.messageId) return true;
                 if (!Array.isArray(m.deliveredToDevices)) m.deliveredToDevices = [];
                 if (!m.deliveredToDevices.includes(devId)) m.deliveredToDevices.push(devId);
-                // Keep message in RAM queue until EVERY linked device of this account has received it!
                 return m.deliveredToDevices.length < totalLinkedCount;
             });
             global.encryptedRamQueue.set(myDigits, updatedQueue);
+            scheduleSaveMsgQueues();
         }
         if (data.senderId) {
-            const { sockIds } = getAllSocketsForPhone(data.senderId);
-            sockIds.forEach(sId => io.to(sId).emit('message_delivered', { messageId: data.messageId }));
+            const { sockIds, matchedPhone: senderNorm } = getAllSocketsForPhone(data.senderId);
+            if (sockIds.length > 0) {
+                sockIds.forEach(sId => io.to(sId).emit('message_delivered', { messageId: data.messageId }));
+            } else {
+                const senderDigits = String(senderNorm || '').replace(/\D/g, '').slice(-10);
+                if (senderDigits.length === 10) {
+                    const actList = global.pendingActionQueue.get(senderDigits) || [];
+                    if (!actList.some(a => a.msgId === data.messageId && a.action === 'delivered_receipt')) {
+                        actList.push({ action: 'delivered_receipt', msgId: data.messageId, queuedAt: Date.now() });
+                        global.pendingActionQueue.set(senderDigits, actList.slice(-120));
+                        scheduleSaveMsgQueues();
+                    }
+                }
+            }
         }
     });
 
     // 💙 MULTI-DEVICE MESSAGE SEEN (BLUE TICK) + OFFLINE QUEUE + OWN-DEVICE READ SYNC
     socket.on('message_seen', (data) => {
-        if (!data || !data.senderId) return;
+        if (!socket.isAuthenticated || !data || !data.senderId) return;
         if (data.messageId && global.deliveredStatusLedger) {
             global.deliveredStatusLedger.set(data.messageId, 'read');
+            scheduleSaveMsgQueues();
         }
         const readerNorm = normalizeServerPhone(socket.userPhone || data.readerId);
         const { sockIds: senderSocks, matchedPhone: senderNorm } = getAllSocketsForPhone(data.senderId);
@@ -1099,19 +1400,21 @@ io.on('connection', (socket) => {
         if (senderSocks.length > 0) {
             senderSocks.forEach(sId => io.to(sId).emit('message_read_update', readPacket));
         } else {
-            // Queue Blue Tick if sender is currently offline so they get it on reconnect!
             const senderDigits = String(senderNorm || '').replace(/\D/g, '').slice(-10);
             if (senderDigits.length === 10) {
                 const actList = global.pendingActionQueue.get(senderDigits) || [];
-                actList.push({
-                    action: 'read_receipt',
-                    msgId: data.messageId,
-                    readerId: readerNorm,
-                    senderId: readerNorm,
-                    receiverId: senderNorm,
-                    queuedAt: Date.now()
-                });
-                global.pendingActionQueue.set(senderDigits, actList.slice(-100));
+                if (!actList.some(a => a.msgId === data.messageId && a.action === 'read_receipt')) {
+                    actList.push({
+                        action: 'read_receipt',
+                        msgId: data.messageId,
+                        readerId: readerNorm,
+                        senderId: readerNorm,
+                        receiverId: senderNorm,
+                        queuedAt: Date.now()
+                    });
+                    global.pendingActionQueue.set(senderDigits, actList.slice(-120));
+                    scheduleSaveMsgQueues();
+                }
             }
         }
 
@@ -1140,40 +1443,54 @@ io.on('connection', (socket) => {
         sockIds.forEach(sId => io.to(sId).emit('typing', typingPayload));
     });
 
-    // ⚡ MULTI-DEVICE EDIT, DELETE-FOR-EVERYONE & REACTION SYNC (Syncs to Peer Devices AND Sender's Own Linked Devices!)
+    // ⚡ MULTI-DEVICE EDIT, DELETE-FOR-EVERYONE, POLL & REACTION SYNC (Auth-Locked + Zero Double Replay)
     socket.on('message_action_sync', (data) => {
-        if (!data || !data.receiverId) return;
+        if (!socket.isAuthenticated || !data || !data.receiverId) return;
         const { sockIds: peerSockets } = getAllSocketsForPhone(data.receiverId);
         const recDigits = String(data.receiverId).replace(/\D/g, '').slice(-10);
+        let queueMutated = false;
 
         if (recDigits.length === 10 && global.encryptedRamQueue.has(recDigits)) {
             const q = global.encryptedRamQueue.get(recDigits) || [];
             const shortId = data.shortId || String(data.msgId || '').replace(/[^a-zA-Z0-9]/g, '').slice(-7);
             if (data.action === 'delete_everyone') {
-                global.encryptedRamQueue.set(recDigits, q.filter(m => m.id !== data.msgId && !String(m.id || '').endsWith(shortId)));
+                const nextQ = q.filter(m => m.id !== data.msgId && !String(m.id || '').endsWith(shortId));
+                if (nextQ.length !== q.length) {
+                    global.encryptedRamQueue.set(recDigits, nextQ);
+                    queueMutated = true;
+                }
             } else if (data.action === 'edit' && data.newText) {
                 q.forEach(m => {
                     if (m.id === data.msgId || String(m.id || '').endsWith(shortId)) {
                         m.text = data.newText;
                         m.edited = true;
+                        queueMutated = true;
                     }
                 });
                 global.encryptedRamQueue.set(recDigits, q);
             }
         }
 
-        if (recDigits.length === 10) {
-            const actList = global.pendingActionQueue.get(recDigits) || [];
-            if (!actList.some(a => a.msgId === data.msgId && a.action === data.action)) {
+        // 1. Online receiver ko live bhejo; sirf OFFLINE receiver ke liye queue me rakho
+        if (peerSockets.length > 0) {
+            peerSockets.forEach(sId => io.to(sId).emit('message_action_sync', data));
+        } else if (recDigits.length === 10) {
+            let actList = global.pendingActionQueue.get(recDigits) || [];
+            if (data.action === 'react' || data.action === 'edit') {
+                // Latest reaction ya edit purane queued entry ko replace karega
+                actList = actList.filter(a => !(a.msgId === data.msgId && a.action === data.action));
                 actList.push({ ...data, queuedAt: Date.now() });
-                global.pendingActionQueue.set(recDigits, actList.slice(-100));
+                queueMutated = true;
+            } else if (!actList.some(a => a.msgId === data.msgId && a.action === data.action && a.optIdx === data.optIdx)) {
+                actList.push({ ...data, queuedAt: Date.now() });
+                queueMutated = true;
             }
+            global.pendingActionQueue.set(recDigits, actList.slice(-120));
         }
 
-        // 1. Emit to all active sockets of the receiver
-        peerSockets.forEach(sId => io.to(sId).emit('message_action_sync', data));
+        if (queueMutated) scheduleSaveMsgQueues();
 
-        // 2. Also mirror the delete/edit/reaction to Sender's own other linked devices!
+        // 2. Mirror delete/edit/reaction/poll to Sender's own other linked devices
         if (socket.userPhone) {
             const { sockIds: myOtherSocks } = getAllSocketsForPhone(socket.userPhone);
             myOtherSocks.forEach(sId => {
@@ -1785,11 +2102,16 @@ io.on('connection', (socket) => {
     }
 
     const saveCommunitiesToDisk = () => {
-        try {
-            const obj = {};
-            global.koveoCommunitiesMap.forEach((v, k) => { obj[k] = v; });
-            fs.writeFileSync(global.COMMUNITIES_DB_FILE, JSON.stringify(obj, null, 2), 'utf8');
-        } catch (e) {}
+        if (global._communitiesSaveTimer) clearTimeout(global._communitiesSaveTimer);
+        global._communitiesSaveTimer = setTimeout(async () => {
+            try {
+                const obj = {};
+                global.koveoCommunitiesMap.forEach((v, k) => { obj[k] = v; });
+                const tmp = global.COMMUNITIES_DB_FILE + '.tmp';
+                await fs.promises.writeFile(tmp, JSON.stringify(obj), 'utf8');
+                await fs.promises.rename(tmp, global.COMMUNITIES_DB_FILE);
+            } catch (e) {}
+        }, 1000);
     };
 
     const notifyHubMembers = (hub, eventName, payload) => {
@@ -2002,6 +2324,33 @@ io.on('connection', (socket) => {
         if (typeof callback === 'function') callback({ success: true });
     });
 
+    // 🎧 KOVEO SOUND: REAL-TIME LISTEN TOGETHER (JAM) & NOW PLAYING SYNC
+    socket.on('music_jam_sync', (data) => {
+        if (!socket.isAuthenticated || !socket.userPhone || !data?.to) return;
+        const senderNorm = normalizeServerPhone(socket.userPhone);
+        const { sockIds } = getAllSocketsForPhone(data.to);
+        const payload = {
+            from: senderNorm,
+            action: data.action || 'sync', // 'play' | 'pause' | 'seek' | 'track'
+            track: data.track || null,
+            currentTime: Number(data.currentTime) || 0,
+            isPlaying: !!data.isPlaying,
+            sentAt: Date.now()
+        };
+        sockIds.forEach(sId => io.to(sId).emit('music_jam_sync', payload));
+    });
+
+    socket.on('music_now_playing', (data) => {
+        if (!socket.isAuthenticated || !socket.userPhone) return;
+        const cleanPhone = normalizeServerPhone(socket.userPhone);
+        socket.broadcast.emit('peer_music_activity', {
+            phone: cleanPhone,
+            title: data?.title ? String(data.title).slice(0, 60) : null,
+            artist: data?.artist ? String(data.artist).slice(0, 50) : null,
+            isPlaying: !!data?.isPlaying
+        });
+    });
+
     // 🔴 MULTI-DEVICE DISCONNECT LOGIC & GHOST CALL CANCELLATION
     socket.on('disconnect', () => {
         const userId = socket.userPhone;
@@ -2038,6 +2387,7 @@ io.on('connection', (socket) => {
                 let uData = registeredUsers.get(userId);
                 uData.last_seen = nowTs;
                 registeredUsers.set(userId, uData);
+                savePersistentUsers();
             }
             socket.broadcast.emit('user_went_offline', { phone: userId, last_seen: nowTs });
             console.log(`🔴 All Devices Offline for: ${userId}`);
